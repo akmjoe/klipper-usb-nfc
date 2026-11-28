@@ -6,12 +6,56 @@ This is for printers where the Klipper host has no free SPI or I2C pins: the rea
 
 ## Hardware
 
-| Part | Notes |
-|------|-------|
-| **ACR122U** USB NFC reader (recommended) | Standard PC/SC smart-card reader, works on Linux with no custom drivers. The ACR1252U also works. |
-| **NTAG213 / 215 / 216** tags | Stickers or coins. NTAG213 (144 bytes) is plenty. |
+Pick one reader:
 
-Avoid cheap "13.56MHz USB RFID readers" that act as a keyboard. They usually only send the tag's serial number as typed keystrokes and often only work with MIFARE tags.
+| Reader | Rough cost | Notes |
+|--------|-----------|-------|
+| **ACR122U** USB NFC reader (or a clone) | $15–45 | Plug and play: a standard USB smart-card reader with no wiring. The ACR1252U also works. |
+| **PN532 module + USB serial adapter** | $8–12 | The cheapest option. Needs 4 wires; see [PN532 wiring](#pn532-wiring). |
+
+You also need **NTAG213 / 215 / 216** tags (stickers or coins). NTAG213 (144 bytes) is plenty.
+
+Avoid cheap "13.56MHz USB RFID readers" that act as a keyboard, and anything marked 125kHz, which can't read NTAG tags.
+
+### PN532 wiring
+
+**Parts**
+- A PN532 module. The common red "PN532 NFC RFID Module V3" with DIP switches is fine.
+- A USB serial adapter with a **CP2102** or **CH340** chip. A CP2102 is preferred, because each one has a serial number that lets the system name it reliably.
+- 4 female-to-female jumper wires.
+
+**1. Set the DIP switches to HSU (UART) mode: both OFF.**
+
+| Mode | SW1 (or "1") | SW2 (or "2") |
+|------|------|------|
+| **HSU / UART (use this)** | **OFF** | **OFF** |
+| I2C | ON | OFF |
+| SPI | OFF | ON |
+
+**2. Wire the module to the adapter.** In UART mode, the module's SDA and SCL pins act as TXD and RXD. Many boards print both names.
+
+```
+ PN532 module            USB serial adapter
+ ────────────            ──────────────────
+ GND          ───────────  GND
+ VCC          ───────────  5V
+ SDA / TXD    ───────────  RXD
+ SCL / RXD    ───────────  TXD
+```
+
+- **TX and RX cross over:** the module's TXD goes to the adapter's RXD, and the module's RXD goes to the adapter's TXD.
+- **Power the module from the adapter's 5V pin.** The module has its own regulator, and the antenna draws more current than most adapters' 3.3V pin can supply.
+- **If the adapter has a 3.3V/5V logic jumper, set it to 3.3V.** The PN532 chip uses 3.3V logic.
+
+**3. Place the module.** Mount it with the antenna (the printed coil) facing where you will tap tags, within about 3 cm. Keep it at least a few cm away from large metal surfaces, which shorten the read range.
+
+**4. Plug in the adapter and find its device name:**
+
+```bash
+ls -l /dev/serial/by-id/
+```
+
+The adapter shows up as `/dev/ttyUSB0`, `/dev/ttyUSB1`, and so on. **Make sure you pick the adapter and not your printer's mainboard.** The printer's port is the one named in the `serial:` line of your Klipper config. If you're unsure, unplug the adapter, run the command again, and see which entry disappears.
 
 ## How a tag is matched to a spool
 
@@ -39,36 +83,47 @@ After setting the spool, the service prints a message in the Klipper console, fo
    cd klipper-usb-nfc
    ```
 
-2. Run the installer:
+2. Plug in the reader, then run the installer for your reader type.
+
+   **ACR122U / other PC/SC reader:**
 
    ```bash
    ./install.sh
    ```
 
+   **PN532:** give the adapter's device name from [PN532 wiring](#pn532-wiring), step 4:
+
+   ```bash
+   ./install.sh --pn532 /dev/ttyUSB1
+   ```
+
    The installer:
-   - installs `pcscd`, the `libccid` USB reader driver and build dependencies;
-   - blacklists the kernel `pn533` / `nfc` modules (see [below](#why-blacklist-the-kernel-nfc-modules));
-   - creates a Python virtualenv in `./venv` and installs `requirements.txt`;
-   - creates `nfc-spoolman.env` from the example;
+   - installs the needed system packages, and creates a Python virtualenv in `./venv` with the packages from `requirements.txt`;
+   - **ACR122U:** installs `pcscd` and the `libccid` reader driver, and blacklists the kernel `pn533` / `nfc` modules (see [below](#why-blacklist-the-kernel-nfc-modules));
+   - **PN532:** adds your user to the `dialout` group, and creates a udev rule so the adapter always appears as `/dev/nfc-pn532`, even if the `ttyUSB` numbers change after a reboot;
+   - creates `nfc-spoolman.env` with the right options for your reader;
    - installs and starts the `nfc-spoolman` systemd service;
    - adds `nfc-spoolman` to `~/printer_data/moonraker.asvc`, if that file exists, so Moonraker is allowed to restart the service.
 
-3. Plug in the reader and check that Linux can see it:
+3. Check that the reader was found:
 
    ```bash
-   pcsc_scan
+   journalctl -u nfc-spoolman -n 20
    ```
 
-   Press Ctrl+C to exit once you see the reader listed.
+   You should see a `Using reader: ...` line. For an ACR122U, you can also run `pcsc_scan`.
 
 4. Look at what is stored on your tags:
 
    ```bash
    sudo systemctl stop nfc-spoolman
-   ~/klipper-usb-nfc/venv/bin/python ~/klipper-usb-nfc/nfc_spoolman.py --dump
+   source ~/klipper-usb-nfc/nfc-spoolman.env
+   ~/klipper-usb-nfc/venv/bin/python ~/klipper-usb-nfc/nfc_spoolman.py $NFC_SPOOLMAN_ARGS --dump
    # tap tags, then press Ctrl+C
    sudo systemctl start nfc-spoolman
    ```
+
+   With a PN532, log out and back in first, so your new `dialout` group membership applies.
 
    - **If the output shows a Spoolman link or a `spool_id`**, the tags already work. Skip to step 6.
    - **Otherwise**, note each tag's `UID` and continue with step 5.
@@ -84,13 +139,10 @@ After setting the spool, the service prints a message in the Klipper console, fo
 If you would rather not run `install.sh`:
 
 ```bash
-sudo apt install pcscd libccid pcsc-tools python3-venv python3-dev swig libpcsclite-dev
-sudo cp blacklist-nfc.conf /etc/modprobe.d/
-sudo modprobe -r pn533_usb pn533 nfc; sudo systemctl restart pcscd
-
+sudo apt install python3-venv python3-dev swig libpcsclite-dev
 python3 -m venv venv
 venv/bin/pip install -r requirements.txt
-cp nfc-spoolman.env.example nfc-spoolman.env
+cp nfc-spoolman.env.example nfc-spoolman.env   # edit for your reader
 
 sed -e "s|%USER%|$USER|g" -e "s|%DIR%|$PWD|g" nfc-spoolman.service \
   | sudo tee /etc/systemd/system/nfc-spoolman.service
@@ -98,24 +150,71 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now nfc-spoolman
 ```
 
-## Configuration
-
-Options go in `nfc-spoolman.env` in the repository folder:
+**ACR122U**, in addition:
 
 ```bash
-NFC_SPOOLMAN_ARGS="--moonraker http://localhost:7125 --spoolman http://localhost:7912"
+sudo apt install pcscd libccid pcsc-tools
+sudo cp blacklist-nfc.conf /etc/modprobe.d/
+sudo modprobe -r pn533_usb pn533 nfc; sudo systemctl restart pcscd
 ```
 
-Restart the service after changing it: `sudo systemctl restart nfc-spoolman`.
+**PN532**, in addition:
+
+1. Add your user to the serial port group:
+
+   ```bash
+   sudo usermod -aG dialout $USER
+   ```
+
+2. Find the adapter's details:
+
+   ```bash
+   udevadm info -q property -n /dev/ttyUSB1 | grep -E 'ID_(VENDOR_ID|MODEL_ID|SERIAL_SHORT|PATH)='
+   ```
+
+3. Create `/etc/udev/rules.d/99-nfc-pn532.rules` containing **one** of these lines.
+
+   If the adapter has an `ID_SERIAL_SHORT`, match it by serial number:
+
+   ```
+   SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="10c4", ENV{ID_MODEL_ID}=="ea60", ENV{ID_SERIAL_SHORT}=="0001", SYMLINK+="nfc-pn532", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"
+   ```
+
+   If it has no serial number (most CH340 adapters), match it by USB port:
+
+   ```
+   SUBSYSTEM=="tty", ENV{ID_PATH}=="pci-0000:00:14.0-usb-0:2:1.0", SYMLINK+="nfc-pn532", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"
+   ```
+
+   Replace the values with the ones from step 2.
+
+4. Reload the rules:
+
+   ```bash
+   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty
+   ```
+
+## Configuration
+
+Options go in `nfc-spoolman.env` in the repository folder. Restart the service after changing it: `sudo systemctl restart nfc-spoolman`.
+
+```bash
+# ACR122U
+NFC_SPOOLMAN_ARGS="--moonraker http://localhost:7125 --spoolman http://localhost:7912"
+# PN532
+NFC_SPOOLMAN_ARGS="--backend pn532 --device tty:nfc-pn532:pn532 --moonraker http://localhost:7125 --spoolman http://localhost:7912"
+```
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `--backend pcsc\|pn532` | `pcsc` | Reader type |
+| `--device PATH` | `tty:nfc-pn532:pn532` | **PN532 only.** Serial device as `tty:<name in /dev>:pn532`, for example `tty:USB0:pn532` for `/dev/ttyUSB0`. |
+| `--reader TEXT` | first reader | **ACR122U only.** Use the reader whose name contains this text. |
+| `--keep-buzzer` | off | **ACR122U only.** Don't silence the beep. The beep is useful as tap feedback. |
 | `--moonraker URL` | `http://localhost:7125` | Moonraker address |
 | `--spoolman URL` | `http://localhost:7912` | Spoolman address. Used only for UID lookups. |
 | `--api-key KEY` | none | Moonraker API key. Needed only if localhost is not in Moonraker's `trusted_clients`. |
 | `--uid-field NAME` | `nfc_uid` | Spoolman spool extra field that holds the tag UID |
-| `--reader TEXT` | first reader | Use the reader whose name contains this text |
-| `--keep-buzzer` | off | Don't silence the ACR122U beep. The beep is useful as tap feedback. |
 | `--dump` | off | Print tag contents only; don't change anything |
 | `-v`, `--verbose` | off | Debug logging |
 
@@ -142,9 +241,7 @@ managed_services: nfc-spoolman
 journalctl -u nfc-spoolman -f
 ```
 
-**The reader is not found, or `pcsc_scan` shows no reader**
-- Check that the kernel NFC modules are not loaded: `lsmod | grep pn533` should print nothing. If it does, run `sudo modprobe -r pn533_usb pn533 nfc` or reboot.
-- Run `sudo systemctl restart pcscd`, then replug the reader.
+Add `-v` to `NFC_SPOOLMAN_ARGS` for debug output.
 
 **"Unknown tag …" in the console**
 The tag has no spool ID on it and its UID isn't in any spool's `nfc_uid` field. Add the UID shown in the message to the right spool in Spoolman.
@@ -155,19 +252,42 @@ Moonraker is not trusting localhost. Either add `127.0.0.1` under `trusted_clien
 **Tapping during a print**
 This changes the active spool, which is useful after a runout swap. From that point on, filament usage is recorded against the new spool.
 
-### Why blacklist the kernel NFC modules?
+### ACR122U
 
-Linux ships a native NFC driver (`pn533_usb`) that claims the ACR122U as soon as it is plugged in. While that driver holds the reader, `pcscd`, which this project uses, cannot open it. Blacklisting the modules leaves the reader free for `pcscd`. This doesn't affect anything else unless you use the kernel NFC stack, for example `neard`.
+**The reader is not found, or `pcsc_scan` shows no reader**
+- Check that the kernel NFC modules are not loaded: `lsmod | grep pn533` should print nothing. If it does, run `sudo modprobe -r pn533_usb pn533 nfc` or reboot.
+- Run `sudo systemctl restart pcscd`, then replug the reader.
+
+#### Why blacklist the kernel NFC modules?
+
+Linux ships a native NFC driver (`pn533_usb`) that claims the ACR122U as soon as it is plugged in. While that driver holds the reader, `pcscd` cannot open it. Blacklisting the modules leaves the reader free for `pcscd`. This doesn't affect anything else unless you use the kernel NFC stack, for example `neard`.
+
+### PN532
+
+**"PN532 not found at tty:nfc-pn532:pn532"**
+- Run `ls -l /dev/nfc-pn532`. If it doesn't exist, the udev rule didn't match. Run `cat /etc/udev/rules.d/99-nfc-pn532.rules` and compare it with `udevadm info -q property -n /dev/ttyUSB1`. If the rule matches by USB port, the adapter must stay in the same port.
+- Check the DIP switches: both must be OFF for UART mode. Unplug the adapter, change the switches, and plug it back in, because the module only reads them at power-up.
+- Check the wiring: TX and RX must be crossed, and VCC must be on 5V.
+- Test against the raw device to rule out the udev rule: `--device tty:USB1:pn532`.
+
+**A CH340 adapter disappears right after plugging in (Ubuntu)**
+The `brltty` braille-display service claims CH340 adapters. Check with `sudo dmesg | grep -i brltty`. If it shows up, remove it with `sudo apt remove brltty`.
+
+**Permission denied on the serial port**
+Your user isn't in the `dialout` group yet. Run `sudo usermod -aG dialout $USER`, then log out and back in. The service picks up the group on restart.
+
+**Tags read only at very short range**
+Check that the antenna side faces the tag and that the module isn't mounted against metal. The 5V supply also matters: a weak USB port can reduce the range.
 
 ## Files
 
 | File | Purpose |
 |------|---------|
 | `nfc_spoolman.py` | The reader service |
-| `install.sh` | Installer |
+| `install.sh` | Installer (`--pn532 <device>` for a PN532) |
 | `nfc-spoolman.service` | systemd unit template (`install.sh` fills in the user and path) |
 | `nfc-spoolman.env.example` | Example options file |
-| `blacklist-nfc.conf` | Kernel module blacklist |
+| `blacklist-nfc.conf` | Kernel module blacklist (ACR122U only) |
 | `requirements.txt` | Python dependencies |
 
 ## Authors

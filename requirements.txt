@@ -1,3 +1,4 @@
 pyscard
+nfcpy
 ndeflib
 requests

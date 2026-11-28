@@ -2,8 +2,12 @@
 """
 NFC -> Spoolman -> Klipper bridge.
 
-Reads NTAG21x tags on a USB PC/SC reader (ACR122U, ACR1252U, ...), works out
-the Spoolman spool ID, and sets it as the active spool through Moonraker.
+Reads NTAG21x tags on a USB NFC reader, works out the Spoolman spool ID, and
+sets it as the active spool through Moonraker.
+
+Supported readers (--backend):
+  pcsc   PC/SC USB readers such as the ACR122U / ACR1252U (default)
+  pn532  PN532 module on a USB serial adapter, in UART/HSU mode
 
 Ways a spool ID is found, in this order:
   1. NDEF URI/Text record containing "web+spoolman:s-<id>" or ".../spool/show/<id>"
@@ -17,62 +21,22 @@ import argparse
 import json
 import logging
 import re
+import signal
+import threading
 import time
 
 import ndef
 import requests
-from smartcard.Exceptions import CardConnectionException, NoCardException
-from smartcard.System import readers
 
 log = logging.getLogger("nfc-spoolman")
 
-APDU_GET_UID = [0xFF, 0xCA, 0x00, 0x00, 0x00]
-APDU_BUZZER_OFF = [0xFF, 0x00, 0x52, 0x00, 0x00]  # ACR122U only
 SPOOLMAN_RE = re.compile(r"(?:web\+spoolman:s-|/spool/show/)(\d+)", re.I)
+stop = threading.Event()
 
 
-def apdu(conn, cmd):
-    data, sw1, sw2 = conn.transmit(cmd)
-    if (sw1, sw2) != (0x90, 0x00):
-        raise IOError(f"APDU {bytes(cmd).hex()} failed: {sw1:02X}{sw2:02X}")
-    return bytes(data)
-
-
-def read_page_block(conn, page):
-    """READ BINARY: returns 16 bytes (4 NTAG pages) starting at `page`."""
-    return apdu(conn, [0xFF, 0xB0, 0x00, page, 0x10])
-
-
-def read_tag(conn):
-    uid = apdu(conn, APDU_GET_UID).hex().upper()
-    cc = read_page_block(conn, 3)[:4]  # capability container
-    size = cc[2] * 8 if cc[0] == 0xE1 else 144  # NTAG213 = 144 bytes
-    mem = b""
-    page = 4
-    while len(mem) < size:
-        mem += read_page_block(conn, page)
-        page += 4
-    return uid, mem[:size]
-
-
-def extract_ndef(mem):
-    """Find the NDEF message TLV (type 0x03) in tag memory."""
-    i = 0
-    while i < len(mem):
-        t = mem[i]
-        if t == 0x00:  # NULL TLV
-            i += 1
-            continue
-        if t == 0xFE or i + 1 >= len(mem):  # terminator
-            break
-        length, hdr = mem[i + 1], 2
-        if length == 0xFF:
-            length, hdr = int.from_bytes(mem[i + 2:i + 4], "big"), 4
-        if t == 0x03:
-            return mem[i + hdr:i + hdr + length]
-        i += hdr + length
-    return None
-
+# --------------------------------------------------------------------------
+# Tag contents -> spool ID
+# --------------------------------------------------------------------------
 
 def decode_records(raw):
     if not raw:
@@ -125,6 +89,10 @@ def spool_id_from_uid(args, uid):
     return None
 
 
+# --------------------------------------------------------------------------
+# Moonraker
+# --------------------------------------------------------------------------
+
 def moonraker_post(args, path, payload):
     headers = {"X-Api-Key": args.api_key} if args.api_key else {}
     r = requests.post(f"{args.moonraker}{path}", json=payload,
@@ -142,59 +110,99 @@ def notify(args, msg):
         log.debug("RESPOND failed: %s", e)
 
 
-def handle_tag(args, uid, mem):
-    records = decode_records(extract_ndef(mem))
-    if args.dump:
-        print(f"UID: {uid}")
-        for rec in records:
-            print(f"  {rec!r}")
-        if not records:
-            print("  (no NDEF records)")
-        return
+def handle_tag(args, uid, ndef_bytes):
+    """Called once per tag tap with the UID (hex) and raw NDEF message bytes."""
+    try:
+        records = decode_records(ndef_bytes)
+        if args.dump:
+            print(f"UID: {uid}")
+            for rec in records:
+                print(f"  {rec!r}")
+            if not records:
+                print("  (no NDEF records)")
+            return
 
-    spool_id = spool_id_from_records(records)
-    if spool_id is None:
-        spool_id = spool_id_from_uid(args, uid)
-    if spool_id is None:
-        notify(args, f"Unknown tag {uid} - set extra field '{args.uid_field}' in Spoolman")
-        return
+        spool_id = spool_id_from_records(records)
+        if spool_id is None:
+            spool_id = spool_id_from_uid(args, uid)
+        if spool_id is None:
+            notify(args, f"Unknown tag {uid} - set extra field '{args.uid_field}' in Spoolman")
+            return
 
-    moonraker_post(args, "/server/spoolman/spool_id", {"spool_id": spool_id})
-    notify(args, f"Active spool set to #{spool_id}")
+        moonraker_post(args, "/server/spoolman/spool_id", {"spool_id": spool_id})
+        notify(args, f"Active spool set to #{spool_id}")
+    except Exception as e:
+        log.error("Handling tag %s failed: %s", uid, e)
 
 
-def pick_reader(name_filter):
-    for r in readers():
-        if name_filter.lower() in str(r).lower():
-            return r
+# --------------------------------------------------------------------------
+# Backend: PC/SC readers (ACR122U, ACR1252U, ...)
+# --------------------------------------------------------------------------
+
+APDU_GET_UID = [0xFF, 0xCA, 0x00, 0x00, 0x00]
+APDU_BUZZER_OFF = [0xFF, 0x00, 0x52, 0x00, 0x00]  # ACR122U only
+
+
+def extract_ndef(mem):
+    """Find the NDEF message TLV (type 0x03) in NTAG user memory."""
+    i = 0
+    while i < len(mem):
+        t = mem[i]
+        if t == 0x00:  # NULL TLV
+            i += 1
+            continue
+        if t == 0xFE or i + 1 >= len(mem):  # terminator
+            break
+        length, hdr = mem[i + 1], 2
+        if length == 0xFF:
+            length, hdr = int.from_bytes(mem[i + 2:i + 4], "big"), 4
+        if t == 0x03:
+            return mem[i + hdr:i + hdr + length]
+        i += hdr + length
     return None
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--moonraker", default="http://localhost:7125")
-    p.add_argument("--spoolman", default="http://localhost:7912")
-    p.add_argument("--api-key", default=None, help="Moonraker API key (if not a trusted client)")
-    p.add_argument("--uid-field", default="nfc_uid", help="Spoolman spool extra field holding tag UID")
-    p.add_argument("--reader", default="", help="Substring of reader name (default: first reader)")
-    p.add_argument("--keep-buzzer", action="store_true", help="Don't silence the ACR122U beep")
-    p.add_argument("--dump", action="store_true", help="Only print tag contents")
-    p.add_argument("-v", "--verbose", action="store_true")
-    args = p.parse_args()
-    args.moonraker = args.moonraker.rstrip("/")
-    args.spoolman = args.spoolman.rstrip("/")
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+def run_pcsc(args):
+    from smartcard.Exceptions import CardConnectionException, NoCardException
+    from smartcard.System import readers
+
+    def apdu(conn, cmd):
+        data, sw1, sw2 = conn.transmit(cmd)
+        if (sw1, sw2) != (0x90, 0x00):
+            raise IOError(f"APDU {bytes(cmd).hex()} failed: {sw1:02X}{sw2:02X}")
+        return bytes(data)
+
+    def read_tag(conn):
+        uid = apdu(conn, APDU_GET_UID).hex().upper()
+        # READ BINARY returns 16 bytes (4 pages); page 3 is the capability container
+        cc = apdu(conn, [0xFF, 0xB0, 0x00, 3, 0x10])[:4]
+        size = cc[2] * 8 if cc[0] == 0xE1 else 144  # NTAG213 = 144 bytes
+        mem, page = b"", 4
+        while len(mem) < size:
+            mem += apdu(conn, [0xFF, 0xB0, 0x00, page, 0x10])
+            page += 4
+        return uid, extract_ndef(mem[:size])
+
+    def pick_reader():
+        for r in readers():
+            if args.reader.lower() in str(r).lower():
+                return r
+        return None
 
     last_uid = None
     buzzer_done = False
-    while True:
-        reader = pick_reader(args.reader)
+    reader_logged = None
+    while not stop.is_set():
+        reader = pick_reader()
         if reader is None:
-            log.debug("No reader found")
+            if reader_logged is not False:
+                log.warning("No PC/SC reader found, waiting...")
+                reader_logged = False
             time.sleep(2)
             continue
+        if reader_logged is not True:
+            log.info("Using reader: %s", reader)
+            reader_logged = True
         conn = reader.createConnection()
         try:
             conn.connect()
@@ -209,7 +217,7 @@ def main():
                 except Exception:
                     pass
                 buzzer_done = True
-            uid, mem = read_tag(conn)
+            uid, ndef_bytes = read_tag(conn)
         except Exception as e:
             log.warning("Read failed: %s", e)
             time.sleep(0.5)
@@ -222,11 +230,91 @@ def main():
 
         if uid != last_uid:
             last_uid = uid
-            try:
-                handle_tag(args, uid, mem)
-            except Exception as e:
-                log.error("Handling tag %s failed: %s", uid, e)
+            handle_tag(args, uid, ndef_bytes)
         time.sleep(0.3)
+
+
+# --------------------------------------------------------------------------
+# Backend: PN532 over a USB serial adapter (via nfcpy)
+# --------------------------------------------------------------------------
+
+def run_pn532(args):
+    import nfc
+
+    def on_connect(tag):
+        uid = bytes(tag.identifier).hex().upper()
+        try:
+            ndef_bytes = tag.ndef.octets if tag.ndef else b""
+        except Exception as e:
+            log.warning("Could not read NDEF from %s: %s", uid, e)
+            ndef_bytes = b""
+        handle_tag(args, uid, ndef_bytes)
+        return True  # keep the tag "connected" so connect() waits for removal
+
+    rdwr = {"on-connect": on_connect, "targets": ["106A"], "beep-on-connect": False}
+    logged_missing = False
+    nfc_log = logging.getLogger("nfc")
+    while not stop.is_set():
+        # nfcpy logs an error on every failed open; we log our own once instead
+        if not args.verbose:
+            nfc_log.setLevel(logging.CRITICAL)
+        try:
+            clf = nfc.ContactlessFrontend(args.device)
+        except OSError as e:
+            if not logged_missing:
+                log.warning("PN532 not found at %s (%s), waiting...", args.device, e)
+                logged_missing = True
+            stop.wait(3)
+            continue
+        finally:
+            nfc_log.setLevel(logging.NOTSET)
+        logged_missing = False
+        log.info("Using reader: %s on %s", clf.device, args.device)
+        try:
+            while not stop.is_set():
+                # Returns True after a tag was tapped and removed, False on a
+                # device error (e.g. unplugged), None when stop is set.
+                if clf.connect(rdwr=rdwr, terminate=stop.is_set) is False:
+                    log.warning("Reader error, reopening")
+                    break
+        finally:
+            clf.close()
+        stop.wait(1)
+
+
+# --------------------------------------------------------------------------
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--backend", choices=["pcsc", "pn532"], default="pcsc",
+                   help="Reader type (default: pcsc)")
+    p.add_argument("--device", default="tty:nfc-pn532:pn532",
+                   help="pn532: nfcpy device path, e.g. tty:nfc-pn532:pn532 for "
+                        "/dev/nfc-pn532, or tty:USB0:pn532 for /dev/ttyUSB0")
+    p.add_argument("--reader", default="",
+                   help="pcsc: substring of reader name (default: first reader)")
+    p.add_argument("--keep-buzzer", action="store_true",
+                   help="pcsc: don't silence the ACR122U beep")
+    p.add_argument("--moonraker", default="http://localhost:7125")
+    p.add_argument("--spoolman", default="http://localhost:7912")
+    p.add_argument("--api-key", default=None, help="Moonraker API key (if not a trusted client)")
+    p.add_argument("--uid-field", default="nfc_uid", help="Spoolman spool extra field holding tag UID")
+    p.add_argument("--dump", action="store_true", help="Only print tag contents")
+    p.add_argument("-v", "--verbose", action="store_true")
+    args = p.parse_args()
+    args.moonraker = args.moonraker.rstrip("/")
+    args.spoolman = args.spoolman.rstrip("/")
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+
+    if args.backend == "pn532":
+        run_pn532(args)
+    else:
+        run_pcsc(args)
 
 
 if __name__ == "__main__":
