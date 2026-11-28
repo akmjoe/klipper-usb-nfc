@@ -13,15 +13,18 @@ Ways a spool ID is found, in this order:
   1. NDEF URI/Text record containing "web+spoolman:s-<id>" or ".../spool/show/<id>"
      (the formats Spoolman's own labels use), or a bare number.
   2. NDEF JSON record (e.g. OpenSpool) with a "spool_id" / "spoolman_id" key.
-  3. Tag UID matched against a Spoolman spool extra field (default: "nfc_uid").
+  3. Spoolman's own tag links (Spoolman 0.27+), looked up by tag UID.
+  4. Tag UID matched against a Spoolman spool extra field (default: "nfc_uid").
 
-Run with --dump to print what is on a tag without changing anything.
+Run with --dump to print what is on a tag without changing anything, or with
+--link SPOOL_ID to link the next tapped tag to that spool in Spoolman.
 """
 import argparse
 import json
 import logging
 import re
 import signal
+import socket
 import threading
 import time
 
@@ -89,6 +92,50 @@ def spool_id_from_uid(args, uid):
     return None
 
 
+def _missing_route(r):
+    """True if Spoolman doesn't know the endpoint at all (older version)."""
+    if r.status_code not in (404, 405):
+        return False
+    try:
+        return r.json().get("detail") in ("Not Found", "Method Not Allowed")
+    except ValueError:
+        return True
+
+
+def spoolman_tag_scan(args, uid):
+    """Look a UID up with Spoolman's tag API (0.27+).
+
+    Returns the scan result, or None if this Spoolman version has no tag API.
+    Reporting the scan also lets a Spoolman browser window paired with this
+    reader (--reader-id) see the tap.
+    """
+    r = requests.post(f"{args.spoolman}/api/v1/tag/scan",
+                      json={"uid": uid, "reader_id": args.reader_id, "name": "Klipper"},
+                      timeout=5)
+    if _missing_route(r):
+        return None
+    r.raise_for_status()
+    return r.json()
+
+
+def spoolman_link_tag(args, spool_id, uid):
+    """Link a tag UID to a spool with Spoolman's tag API (0.27+)."""
+    r = requests.post(f"{args.spoolman}/api/v1/spool/{spool_id}/tag",
+                      json={"uid": uid}, timeout=5)
+    if _missing_route(r):
+        raise RuntimeError("this Spoolman version cannot link tags - update to 0.27 or newer, "
+                           f"or put the UID in the '{args.uid_field}' extra field")
+    if r.status_code == 409:
+        body = r.json()
+        other = body.get("spool_id") or body.get("filament_id")
+        raise RuntimeError(f"tag {uid} is already linked to "
+                           + (f"spool #{other}" if body.get("spool_id") else
+                              f"filament #{other}" if other else "something else"))
+    if r.status_code == 404:
+        raise RuntimeError(f"spool #{spool_id} does not exist in Spoolman")
+    r.raise_for_status()
+
+
 # --------------------------------------------------------------------------
 # Moonraker
 # --------------------------------------------------------------------------
@@ -122,11 +169,38 @@ def handle_tag(args, uid, ndef_bytes):
                 print("  (no NDEF records)")
             return
 
+        if args.link is not None:
+            try:
+                spoolman_link_tag(args, args.link, uid)
+                notify(args, f"Tag {uid} linked to spool #{args.link}")
+                moonraker_post(args, "/server/spoolman/spool_id", {"spool_id": args.link})
+                notify(args, f"Active spool set to #{args.link}")
+            finally:
+                stop.set()  # one tag per --link run, whether or not it worked
+            return
+
         spool_id = spool_id_from_records(records)
-        if spool_id is None:
+
+        tag_api = False
+        if not args.no_tag_api:
+            result = spoolman_tag_scan(args, uid)
+            tag_api = result is not None
+            if result and spool_id is None:
+                spool_id = result.get("matched_spool_id")
+                if spool_id is None and result.get("matched_filament_id"):
+                    notify(args, f"Tag {uid} is linked to filament "
+                                 f"#{result['matched_filament_id']} in Spoolman, not to a spool")
+                    return
+
+        if spool_id is None and args.uid_field:
             spool_id = spool_id_from_uid(args, uid)
+
         if spool_id is None:
-            notify(args, f"Unknown tag {uid} - set extra field '{args.uid_field}' in Spoolman")
+            if tag_api:
+                notify(args, f"Unknown tag {uid} - link it to a spool in Spoolman "
+                             f"or with: nfc_spoolman.py --link SPOOL_ID")
+            else:
+                notify(args, f"Unknown tag {uid} - set extra field '{args.uid_field}' in Spoolman")
             return
 
         moonraker_post(args, "/server/spoolman/spool_id", {"spool_id": spool_id})
@@ -299,17 +373,30 @@ def main():
     p.add_argument("--moonraker", default="http://localhost:7125")
     p.add_argument("--spoolman", default="http://localhost:7912")
     p.add_argument("--api-key", default=None, help="Moonraker API key (if not a trusted client)")
-    p.add_argument("--uid-field", default="nfc_uid", help="Spoolman spool extra field holding tag UID")
+    p.add_argument("--reader-id", default=None,
+                   help="Reader id reported to Spoolman's tag API (default: klipper-<hostname>)")
+    p.add_argument("--no-tag-api", action="store_true",
+                   help="Don't use Spoolman's tag links (Spoolman 0.27+)")
+    p.add_argument("--uid-field", default="nfc_uid",
+                   help="Spoolman spool extra field holding the tag UID; '' to turn off")
     p.add_argument("--dump", action="store_true", help="Only print tag contents")
+    p.add_argument("--link", type=int, metavar="SPOOL_ID",
+                   help="Link the next tapped tag to this spool in Spoolman, select it, and exit")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args()
     args.moonraker = args.moonraker.rstrip("/")
     args.spoolman = args.spoolman.rstrip("/")
+    if args.reader_id is None:
+        host = re.sub(r"[^A-Za-z0-9._:-]", "-", socket.gethostname())
+        args.reader_id = ("klipper-" + host)[:64]
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
+
+    if args.link is not None:
+        log.info("Tap the tag to link to spool #%s...", args.link)
 
     if args.backend == "pn532":
         run_pn532(args)

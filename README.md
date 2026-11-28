@@ -63,7 +63,8 @@ The service tries these in order and uses the first match:
 
 1. **Spoolman link on the tag.** An NDEF URI or Text record containing `web+spoolman:s-<id>` or `.../spool/show/<id>` (the formats Spoolman's own labels use), or just a bare spool number.
 2. **JSON on the tag.** An NDEF JSON record (for example OpenSpool format) with a `spool_id` or `spoolman_id` key.
-3. **Tag serial number (UID).** Matched against a Spoolman spool extra field named `nfc_uid`. This works with any tag, including blank or locked ones.
+3. **Spoolman's tag links (Spoolman 0.27 or newer).** The tag's serial number (UID) is looked up in Spoolman's own tag links. This works with any tag, including blank or locked ones. Each tap is also reported to Spoolman as a scan from reader `klipper-<hostname>`, so a Spoolman browser window paired with that reader sees it.
+4. **A spool extra field holding the UID** (default name `nfc_uid`). This is for Spoolman versions older than 0.27.
 
 After setting the spool, the service prints a message in the Klipper console, for example `NFC: Active spool set to #12`. Holding a tag on the reader only triggers once; remove it and tap again to re-scan.
 
@@ -126,13 +127,35 @@ After setting the spool, the service prints a message in the Klipper console, fo
    With a PN532, log out and back in first, so your new `dialout` group membership applies.
 
    - **If the output shows a Spoolman link or a `spool_id`**, the tags already work. Skip to step 6.
-   - **Otherwise**, note each tag's `UID` and continue with step 5.
+   - **Otherwise**, continue with step 5 to link each tag to its spool.
 
-5. Map tag UIDs to spools in Spoolman:
-   1. In Spoolman go to **Settings → Extra Fields → Spool** and add a **Text** field with the key `nfc_uid`.
-   2. Edit each spool and paste its tag UID into that field, for example `04A1B2C3D4E580`. Colons and spaces are ignored, and upper or lower case both work.
+5. Link each tag to its spool. See [Linking tags to spools](#linking-tags-to-spools).
 
 6. Tap a tag. The Klipper console should show `NFC: Active spool set to #<id>`.
+
+## Linking tags to spools
+
+Tags that already store a spool ID need no linking. Any other tag is identified by its serial number (UID), which has to be linked to a spool once.
+
+**Spoolman 0.27 or newer: link from the command line.** Run this with the spool's ID from Spoolman, then tap the tag:
+
+```bash
+sudo systemctl stop nfc-spoolman
+source ~/klipper-usb-nfc/nfc-spoolman.env
+~/klipper-usb-nfc/venv/bin/python ~/klipper-usb-nfc/nfc_spoolman.py $NFC_SPOOLMAN_ARGS --link 12
+sudo systemctl start nfc-spoolman
+```
+
+This links the tag in Spoolman, makes spool 12 the active spool, and exits. The link is stored in Spoolman itself, so it also shows on the spool in Spoolman's web UI, and any other reader or client using Spoolman's tag links recognises the tag too.
+
+You can also link tags from Spoolman's web UI. Pair the browser with reader `klipper-<hostname>`, the name the service reports taps under, and tap the tag while the service is running.
+
+**Older Spoolman: use an extra field.**
+1. In Spoolman go to **Settings → Extra Fields → Spool** and add a **Text** field with the key `nfc_uid`.
+2. Tap the tag. The console shows `Unknown tag <UID>`.
+3. Edit the spool and paste that UID into the `nfc_uid` field, for example `04A1B2C3D4E580`. Colons and spaces are ignored, and upper or lower case both work.
+
+Tags already set up through the `nfc_uid` field keep working after you upgrade Spoolman, so there's no need to relink them.
 
 ### Manual installation
 
@@ -214,8 +237,11 @@ NFC_SPOOLMAN_ARGS="--backend pn532 --device tty:nfc-pn532:pn532 --moonraker http
 | `--moonraker URL` | `http://localhost:7125` | Moonraker address |
 | `--spoolman URL` | `http://localhost:7912` | Spoolman address. Used only for UID lookups. |
 | `--api-key KEY` | none | Moonraker API key. Needed only if localhost is not in Moonraker's `trusted_clients`. |
-| `--uid-field NAME` | `nfc_uid` | Spoolman spool extra field that holds the tag UID |
+| `--reader-id ID` | `klipper-<hostname>` | Reader name reported to Spoolman with each tap |
+| `--no-tag-api` | off | Don't use Spoolman's tag links |
+| `--uid-field NAME` | `nfc_uid` | Spoolman spool extra field that holds the tag UID. Use `--uid-field ""` to turn it off. |
 | `--dump` | off | Print tag contents only; don't change anything |
+| `--link SPOOL_ID` | none | Link the next tapped tag to this spool, select the spool, and exit. Needs Spoolman 0.27 or newer. |
 | `-v`, `--verbose` | off | Debug logging |
 
 ## Moonraker update manager (optional)
@@ -244,7 +270,13 @@ journalctl -u nfc-spoolman -f
 Add `-v` to `NFC_SPOOLMAN_ARGS` for debug output.
 
 **"Unknown tag …" in the console**
-The tag has no spool ID on it and its UID isn't in any spool's `nfc_uid` field. Add the UID shown in the message to the right spool in Spoolman.
+The tag has no spool ID on it and isn't linked to a spool. Link it as described in [Linking tags to spools](#linking-tags-to-spools).
+
+**"Tag … is linked to filament #N in Spoolman, not to a spool"**
+In Spoolman, the tag identifies a filament type rather than a specific spool. Link it to a spool instead.
+
+**"tag … is already linked to spool #N" when using `--link`**
+Each tag can only be linked to one spool. Remove the old link on that spool in Spoolman first.
 
 **HTTP 401 or 403 errors in the log**
 Moonraker is not trusting localhost. Either add `127.0.0.1` under `trusted_clients` in `moonraker.conf`, or pass `--api-key`.
