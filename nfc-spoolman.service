@@ -1,0 +1,15 @@
+[Unit]
+Description=NFC tag -> Spoolman active spool
+After=network-online.target pcscd.service moonraker.service
+Wants=pcscd.service
+
+[Service]
+User=%USER%
+WorkingDirectory=%DIR%
+EnvironmentFile=-%DIR%/nfc-spoolman.env
+ExecStart=%DIR%/venv/bin/python %DIR%/nfc_spoolman.py $NFC_SPOOLMAN_ARGS
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
