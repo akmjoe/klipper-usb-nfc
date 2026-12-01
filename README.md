@@ -78,25 +78,25 @@ After setting the spool, the service prints a message in the Klipper console, fo
 
 1. Clone the repository as the user that runs Klipper (not root):
 
-   ```bash
-   cd ~
-   git clone https://github.com/akmjoe/klipper-usb-nfc.git
-   cd klipper-usb-nfc
-   ```
+```bash
+cd ~
+git clone https://github.com/akmjoe/klipper-usb-nfc.git
+cd klipper-usb-nfc
+```
 
 2. Plug in the reader, then run the installer for your reader type.
 
    **ACR122U / other PC/SC reader:**
 
-   ```bash
-   ./install.sh
-   ```
+```bash
+./install.sh
+```
 
    **PN532:** give the adapter's device name from [PN532 wiring](#pn532-wiring), step 4:
 
-   ```bash
-   ./install.sh --pn532 /dev/ttyUSB1
-   ```
+```bash
+./install.sh --pn532 /dev/ttyUSB1
+```
 
    The installer:
    - installs the needed system packages, and creates a Python virtualenv in `./venv` with the packages from `requirements.txt`;
@@ -116,13 +116,13 @@ After setting the spool, the service prints a message in the Klipper console, fo
 
 4. Look at what is stored on your tags:
 
-   ```bash
-   sudo systemctl stop nfc-spoolman
-   source ~/klipper-usb-nfc/nfc-spoolman.env
-   ~/klipper-usb-nfc/venv/bin/python ~/klipper-usb-nfc/nfc_spoolman.py $NFC_SPOOLMAN_ARGS --dump
-   # tap tags, then press Ctrl+C
-   sudo systemctl start nfc-spoolman
-   ```
+```bash
+sudo systemctl stop nfc-spoolman
+source ~/klipper-usb-nfc/nfc-spoolman.env
+~/klipper-usb-nfc/venv/bin/python ~/klipper-usb-nfc/nfc_spoolman.py $NFC_SPOOLMAN_ARGS --dump
+# tap tags, then press Ctrl+C
+sudo systemctl start nfc-spoolman
+```
 
    With a PN532, log out and back in first, so your new `dialout` group membership applies.
 
