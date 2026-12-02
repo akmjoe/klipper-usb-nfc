@@ -104,7 +104,8 @@ cd klipper-usb-nfc
    - **PN532:** adds your user to the `dialout` group, and creates a udev rule so the adapter always appears as `/dev/nfc-pn532`, even if the `ttyUSB` numbers change after a reboot;
    - creates `nfc-spoolman.env` with the right options for your reader;
    - installs and starts the `nfc-spoolman` systemd service;
-   - adds `nfc-spoolman` to `~/printer_data/moonraker.asvc`, if that file exists, so Moonraker is allowed to restart the service.
+   - adds `nfc-spoolman` to `~/printer_data/moonraker.asvc`, if that file exists, so Moonraker is allowed to restart the service;
+   - links `nfc_spoolman.cfg` into `~/printer_data/config`, for the [tag linking macros](#linking-tags-to-spools).
 
 3. Check that the reader was found:
 
@@ -137,7 +138,25 @@ sudo systemctl start nfc-spoolman
 
 Tags that already store a spool ID need no linking. Any other tag is identified by its serial number (UID), which has to be linked to a spool once.
 
-**Spoolman 0.27 or newer: link from the command line.** Run this with the spool's ID from Spoolman, then tap the tag:
+**From Klipper (recommended).** The installer puts `nfc_spoolman.cfg` in your Klipper config folder. Add this line to `printer.cfg` and restart Klipper:
+
+```ini
+[include nfc_spoolman.cfg]
+```
+
+Then, from the console or the macro buttons in Mainsail or Fluidd:
+
+| Command | What it does |
+|---------|--------------|
+| `NFC_LINK_SPOOL` | Links the next tapped tag to the active spool |
+| `NFC_LINK_SPOOL SPOOL=12` | Links the next tapped tag to spool 12 and makes it the active spool |
+| `NFC_LINK_SPOOL COUNT=2` | Links the next two tapped tags to the same spool, for spools with a tag on each side |
+| `NFC_LINK_SPOOL TIMEOUT=120` | Waits up to 120 seconds for each tap (default 60) |
+| `NFC_LINK_CANCEL` | Stops waiting |
+
+The service must be running. On Spoolman 0.27 or newer the tag is linked with Spoolman's tag links. On older versions, or with `--no-tag-api`, the UID is added to the spool's `nfc_uid` extra field, which has to exist first (see the extra field steps below). A tag already linked to a different spool is refused, and that cancels the rest of the linking. Tapping a tag that is already linked to the chosen spool doesn't count towards `COUNT`. You can combine the options, for example `NFC_LINK_SPOOL SPOOL=12 COUNT=2`.
+
+**From the command line.** Run this with the spool's ID from Spoolman, then tap the tag:
 
 ```bash
 sudo systemctl stop nfc-spoolman
@@ -150,7 +169,7 @@ This links the tag in Spoolman, makes spool 12 the active spool, and exits. The 
 
 You can also link tags from Spoolman's web UI. Pair the browser with reader `klipper-<hostname>`, the name the service reports taps under, and tap the tag while the service is running.
 
-**Older Spoolman: use an extra field.**
+**Older Spoolman: edit the extra field by hand.**
 1. In Spoolman go to **Settings → Extra Fields → Spool** and add a **Text** field with the key `nfc_uid`.
 2. Tap the tag. The console shows `Unknown tag <UID>`.
 3. Edit the spool and paste that UID into the `nfc_uid` field, for example `04A1B2C3D4E580`. To use several tags on one spool, separate the UIDs with commas, for example `04A1B2C3D4E580, 04F6A7B8C9D0E1`. Colons and spaces are ignored, and upper or lower case both work.
@@ -235,13 +254,13 @@ NFC_SPOOLMAN_ARGS="--backend pn532 --device tty:nfc-pn532:pn532 --moonraker http
 | `--reader TEXT` | first reader | **ACR122U only.** Use the reader whose name contains this text. |
 | `--keep-buzzer` | off | **ACR122U only.** Don't silence the beep. The beep is useful as tap feedback. |
 | `--moonraker URL` | `http://localhost:7125` | Moonraker address |
-| `--spoolman URL` | `http://localhost:7912` | Spoolman address. Used only for UID lookups. |
+| `--spoolman URL` | `http://localhost:7912` | Spoolman address. Used for UID lookups and linking. |
 | `--api-key KEY` | none | Moonraker API key. Needed only if localhost is not in Moonraker's `trusted_clients`. |
 | `--reader-id ID` | `klipper-<hostname>` | Reader name reported to Spoolman with each tap |
 | `--no-tag-api` | off | Don't use Spoolman's tag links |
 | `--uid-field NAME` | `nfc_uid` | Spoolman spool extra field that holds the tag UID. Use `--uid-field ""` to turn it off. |
 | `--dump` | off | Print tag contents only; don't change anything |
-| `--link SPOOL_ID` | none | Link the next tapped tag to this spool, select the spool, and exit. Needs Spoolman 0.27 or newer. |
+| `--link SPOOL_ID` | none | Link the next tapped tag to this spool, select the spool, and exit. Uses the `--uid-field` extra field on Spoolman older than 0.27. |
 | `-v`, `--verbose` | off | Debug logging |
 
 ## Moonraker update manager (optional)
@@ -316,6 +335,7 @@ Check that the antenna side faces the tag and that the module isn't mounted agai
 | File | Purpose |
 |------|---------|
 | `nfc_spoolman.py` | The reader service |
+| `nfc_spoolman.cfg` | Klipper macros for linking tags (`NFC_LINK_SPOOL`, `NFC_LINK_CANCEL`) |
 | `install.sh` | Installer (`--pn532 <device>` for a PN532) |
 | `nfc-spoolman.service` | systemd unit template (`install.sh` fills in the user and path) |
 | `nfc-spoolman.env.example` | Example options file |

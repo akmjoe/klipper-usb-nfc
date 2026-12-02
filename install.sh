@@ -109,6 +109,16 @@ if [ -f "$ASVC" ] && ! grep -qx "$SERVICE" "$ASVC"; then
     echo "$SERVICE" >> "$ASVC"
 fi
 
+# Klipper macros for linking tags from the console
+CONFIG_DIR="$(eval echo ~"$RUN_USER")/printer_data/config"
+if [ -d "$CONFIG_DIR" ]; then
+    echo "==> Linking nfc_spoolman.cfg into $CONFIG_DIR"
+    ln -sfn "$DIR/nfc_spoolman.cfg" "$CONFIG_DIR/nfc_spoolman.cfg"
+    if ! grep -qs '^\[include nfc_spoolman.cfg\]' "$CONFIG_DIR/printer.cfg"; then
+        echo "    To link tags from Klipper, add  [include nfc_spoolman.cfg]  to printer.cfg"
+    fi
+fi
+
 echo
 echo "Done. Follow the logs with:  journalctl -u $SERVICE -f"
 if [ "$BACKEND" = pn532 ]; then

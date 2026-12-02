@@ -17,7 +17,11 @@ Ways a spool ID is found, in this order:
   4. Tag UID matched against a Spoolman spool extra field (default: "nfc_uid").
 
 Run with --dump to print what is on a tag without changing anything, or with
---link SPOOL_ID to link the next tapped tag to that spool in Spoolman.
+--link SPOOL_ID to link the next tapped tag to that spool in Spoolman. While the
+service runs, the NFC_LINK_SPOOL Klipper macro (nfc_spoolman.cfg) does the same.
+
+Links use Spoolman's tag API (0.27+). On older versions, or with --no-tag-api,
+the UID is added to the spool's UID extra field instead.
 """
 import argparse
 import json
@@ -126,14 +130,19 @@ def spoolman_tag_scan(args, uid):
 
 
 def spoolman_link_tag(args, spool_id, uid):
-    """Link a tag UID to a spool with Spoolman's tag API (0.27+)."""
+    """Link a tag UID to a spool with Spoolman's tag API (0.27+).
+
+    Returns "linked", "already" if it was already linked to this spool, or
+    None if this Spoolman version has no tag API.
+    """
     r = requests.post(f"{args.spoolman}/api/v1/spool/{spool_id}/tag",
                       json={"uid": uid}, timeout=5)
     if _missing_route(r):
-        raise RuntimeError("this Spoolman version cannot link tags - update to 0.27 or newer, "
-                           f"or put the UID in the '{args.uid_field}' extra field")
+        return None
     if r.status_code == 409:
         body = r.json()
+        if str(body.get("spool_id")) == str(spool_id):
+            return "already"
         other = body.get("spool_id") or body.get("filament_id")
         raise RuntimeError(f"tag {uid} is already linked to "
                            + (f"spool #{other}" if body.get("spool_id") else
@@ -141,6 +150,59 @@ def spoolman_link_tag(args, spool_id, uid):
     if r.status_code == 404:
         raise RuntimeError(f"spool #{spool_id} does not exist in Spoolman")
     r.raise_for_status()
+    return "linked"
+
+
+def spoolman_add_uid_field(args, spool_id, uid):
+    """Add a UID to the spool's comma-separated UID extra field.
+
+    Returns "linked", or "already" if the UID was already in the field.
+    """
+    r = requests.get(f"{args.spoolman}/api/v1/spool/{spool_id}", timeout=5)
+    if r.status_code == 404:
+        raise RuntimeError(f"spool #{spool_id} does not exist in Spoolman")
+    r.raise_for_status()
+    extra = r.json().get("extra") or {}
+    try:
+        current = json.loads(extra.get(args.uid_field) or '""')
+    except ValueError:
+        current = extra.get(args.uid_field)
+    if uid in _uid_list(current):
+        return "already"
+    other = spool_id_from_uid(args, uid)
+    if other is not None:
+        raise RuntimeError(f"tag {uid} is already in spool #{other}'s '{args.uid_field}' field")
+    items = current if isinstance(current, list) else [s.strip() for s in str(current).split(",")]
+    value = ", ".join([s for s in map(str, items) if s.strip()] + [uid])
+    # Spoolman replaces the whole extra dict on PATCH, so send every field back
+    extra[args.uid_field] = json.dumps(value)
+    r = requests.patch(f"{args.spoolman}/api/v1/spool/{spool_id}",
+                       json={"extra": extra}, timeout=5)
+    if r.status_code == 400:
+        raise RuntimeError(f"Spoolman rejected the update - is '{args.uid_field}' set up as a "
+                           f"Text extra field for spools? ({r.text})")
+    r.raise_for_status()
+    return "linked"
+
+
+def link_tag(args, spool_id, uid):
+    """Link a tag to a spool, then make that spool the active one.
+
+    Returns False if the tag was already linked to this spool.
+    """
+    result = None if args.no_tag_api else spoolman_link_tag(args, spool_id, uid)
+    if result is None:
+        if not args.uid_field:
+            raise RuntimeError("this Spoolman version cannot link tags - update to 0.27 "
+                               "or newer, or turn the UID extra field back on")
+        result = spoolman_add_uid_field(args, spool_id, uid)
+    if result == "already":
+        notify(args, f"Tag {uid} is already linked to spool #{spool_id}")
+    else:
+        notify(args, f"Tag {uid} linked to spool #{spool_id}")
+    moonraker_post(args, "/server/spoolman/spool_id", {"spool_id": spool_id})
+    notify(args, f"Active spool set to #{spool_id}")
+    return result == "linked"
 
 
 # --------------------------------------------------------------------------
@@ -155,13 +217,73 @@ def moonraker_post(args, path, payload):
     return r.json()
 
 
+def moonraker_get(args, path, params=None):
+    headers = {"X-Api-Key": args.api_key} if args.api_key else {}
+    r = requests.get(f"{args.moonraker}{path}", params=params,
+                     headers=headers, timeout=10)
+    r.raise_for_status()
+    return r.json()
+
+
+LINK_MACRO = "gcode_macro NFC_LINK_SPOOL"
+
+
+def pending_link(args):
+    """(spool ID, tags left) NFC_LINK_SPOOL is waiting for, or None.
+
+    A spool ID of 0 means the active spool.
+    """
+    try:
+        status = moonraker_get(args, "/printer/objects/query",
+                               {LINK_MACRO: "pending,remaining"})["result"]["status"]
+    except Exception as e:
+        log.debug("Could not read %s: %s", LINK_MACRO, e)
+        return None
+    macro = status.get(LINK_MACRO, {})  # absent if the macro isn't installed
+    pending, remaining = macro.get("pending", -1), macro.get("remaining", 1)
+    if not isinstance(pending, int) or pending < 0:
+        return None
+    return pending, max(remaining if isinstance(remaining, int) else 1, 1)
+
+
+def active_spool(args):
+    return moonraker_get(args, "/server/spoolman/spool_id")["result"].get("spool_id")
+
+
 def notify(args, msg):
     log.info(msg)
+    msg = msg.replace('"', "'")  # a double quote would end RESPOND's MSG early
     try:
         moonraker_post(args, "/printer/gcode/script",
                        {"script": f'RESPOND PREFIX="NFC" MSG="{msg}"'})
     except Exception as e:
         log.debug("RESPOND failed: %s", e)
+
+
+def gcode(args, script):
+    moonraker_post(args, "/printer/gcode/script", {"script": script})
+
+
+def link_pending(args, uid, spool_id, remaining):
+    """Link a tag for NFC_LINK_SPOOL, then wait for the next one or finish."""
+    try:
+        spool_id = spool_id or active_spool(args)
+        if not spool_id:
+            raise RuntimeError("no active spool - run NFC_LINK_SPOOL SPOOL=<id>")
+        if link_tag(args, spool_id, uid):
+            remaining -= 1
+        if remaining > 0:
+            # Pin the spool ID so later tags go to the same spool
+            gcode(args, f"_NFC_LINK_NEXT SPOOL={spool_id} REMAINING={remaining}")
+        else:
+            gcode(args, "NFC_LINK_CANCEL QUIET=1")
+    except Exception as e:
+        # Stop waiting, so a failed link doesn't capture the next tap too
+        try:
+            gcode(args, "NFC_LINK_CANCEL QUIET=1")
+        except Exception:
+            pass
+        notify(args, f"Linking tag {uid} failed, linking cancelled: {e}")
 
 
 def handle_tag(args, uid, ndef_bytes):
@@ -178,12 +300,14 @@ def handle_tag(args, uid, ndef_bytes):
 
         if args.link is not None:
             try:
-                spoolman_link_tag(args, args.link, uid)
-                notify(args, f"Tag {uid} linked to spool #{args.link}")
-                moonraker_post(args, "/server/spoolman/spool_id", {"spool_id": args.link})
-                notify(args, f"Active spool set to #{args.link}")
+                link_tag(args, args.link, uid)
             finally:
                 stop.set()  # one tag per --link run, whether or not it worked
+            return
+
+        pending = pending_link(args)
+        if pending is not None:
+            link_pending(args, uid, *pending)
             return
 
         spool_id = spool_id_from_records(records)
@@ -204,10 +328,11 @@ def handle_tag(args, uid, ndef_bytes):
 
         if spool_id is None:
             if tag_api:
-                notify(args, f"Unknown tag {uid} - link it to a spool in Spoolman "
-                             f"or with: nfc_spoolman.py --link SPOOL_ID")
+                notify(args, f"Unknown tag {uid} - run NFC_LINK_SPOOL and tap it again, "
+                             f"or link it in Spoolman")
             else:
-                notify(args, f"Unknown tag {uid} - set extra field '{args.uid_field}' in Spoolman")
+                notify(args, f"Unknown tag {uid} - run NFC_LINK_SPOOL and tap it again, "
+                             f"or set extra field '{args.uid_field}' in Spoolman")
             return
 
         moonraker_post(args, "/server/spoolman/spool_id", {"spool_id": spool_id})
