@@ -268,7 +268,7 @@ NFC_SPOOLMAN_ARGS="--backend pn532 --device tty:nfc-pn532:pn532 --moonraker http
 To get updates through Mainsail or Fluidd, add this to `moonraker.conf` and restart Moonraker:
 
 ```ini
-[update_manager klipper-usb-nfc]
+[update_manager nfc-spoolman]
 type: git_repo
 path: ~/klipper-usb-nfc
 origin: https://github.com/akmjoe/klipper-usb-nfc.git
@@ -277,6 +277,8 @@ virtualenv: ~/klipper-usb-nfc/venv
 requirements: requirements.txt
 managed_services: nfc-spoolman
 ```
+
+The section name must match the service name (`nfc-spoolman`); Moonraker only lets `managed_services` name the section's own service, `klipper` or `moonraker`.
 
 ## Troubleshooting
 
