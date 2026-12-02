@@ -153,7 +153,7 @@ You can also link tags from Spoolman's web UI. Pair the browser with reader `kli
 **Older Spoolman: use an extra field.**
 1. In Spoolman go to **Settings → Extra Fields → Spool** and add a **Text** field with the key `nfc_uid`.
 2. Tap the tag. The console shows `Unknown tag <UID>`.
-3. Edit the spool and paste that UID into the `nfc_uid` field, for example `04A1B2C3D4E580`. Colons and spaces are ignored, and upper or lower case both work.
+3. Edit the spool and paste that UID into the `nfc_uid` field, for example `04A1B2C3D4E580`. To use several tags on one spool, separate the UIDs with commas, for example `04A1B2C3D4E580, 04F6A7B8C9D0E1`. Colons and spaces are ignored, and upper or lower case both work.
 
 Tags already set up through the `nfc_uid` field keep working after you upgrade Spoolman, so there's no need to relink them.
 

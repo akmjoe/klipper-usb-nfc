@@ -87,9 +87,16 @@ def spool_id_from_uid(args, uid):
             val = json.loads(val)  # Spoolman stores extra values JSON-encoded
         except ValueError:
             pass
-        if str(val).replace(":", "").replace(" ", "").upper() == uid:
+        if uid in _uid_list(val):
             return spool["id"]
     return None
+
+
+def _uid_list(val):
+    """Normalise an extra-field value holding one or more UIDs ("04:AB,05CD")."""
+    items = val if isinstance(val, list) else str(val).split(",")
+    return {str(item).replace(":", "").replace(" ", "").replace("-", "").upper()
+            for item in items if str(item).strip()}
 
 
 def _missing_route(r):
