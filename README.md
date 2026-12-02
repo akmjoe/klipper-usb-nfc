@@ -275,6 +275,8 @@ After each tap, the service runs one of these macros from `nfc_spoolman.cfg`:
 
 They do nothing by default. To use one, define the same section again in `printer.cfg`, **below** the `[include nfc_spoolman.cfg]` line. The later definition replaces the empty one.
 
+A tag for the spool that is already active is ignored: no console message and no hook. That way a reader left next to the spool during a print, which can read the same tag over and over, doesn't beep each time.
+
 These hooks run only for NFC taps. Picking a spool in Mainsail, Fluidd or Spoolman doesn't call them.
 
 ### Example: a beep on each tap
@@ -376,7 +378,7 @@ Each tag can only be linked to one spool. Remove the old link on that spool in S
 Moonraker is not trusting localhost. Either add `127.0.0.1` under `trusted_clients` in `moonraker.conf`, or pass `--api-key`.
 
 **Tapping during a print**
-This changes the active spool, which is useful after a runout swap. From that point on, filament usage is recorded against the new spool.
+This changes the active spool, which is useful after a runout swap. From that point on, filament usage is recorded against the new spool. Tapping the tag of the spool that is already active does nothing.
 
 ### ACR122U
 

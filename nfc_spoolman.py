@@ -394,6 +394,17 @@ def handle_tag(args, uid, ndef_bytes):
             event(args, "UNKNOWN_TAG", uid=uid)
             return
 
+        # A reader left next to the spool sees the same tag again and again;
+        # stay quiet unless the active spool would actually change.
+        try:
+            current = active_spool(args)
+        except Exception as e:
+            log.debug("Could not read the active spool: %s", e)
+            current = None
+        if current is not None and int(current) == int(spool_id):
+            log.info("Tag %s: spool #%s is already active", uid, spool_id)
+            return
+
         moonraker_post(args, "/server/spoolman/spool_id", {"spool_id": spool_id})
         notify(args, f"Active spool set to #{spool_id}")
         event(args, "SPOOL_SET", spool=spool_id, uid=uid, linked=0)
