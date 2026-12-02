@@ -83,24 +83,49 @@ def spool_id_from_records(records):
 def spool_id_from_uid(args, uid):
     r = requests.get(f"{args.spoolman}/api/v1/spool", timeout=5)
     r.raise_for_status()
+    with_field = 0
     for spool in r.json():
         val = (spool.get("extra") or {}).get(args.uid_field)
         if not val:
             continue
-        try:
-            val = json.loads(val)  # Spoolman stores extra values JSON-encoded
-        except ValueError:
-            pass
-        if uid in _uid_list(val):
+        with_field += 1
+        uids = _uid_list(val)
+        log.debug("Spool #%s %s=%r -> %s", spool["id"], args.uid_field, val, sorted(uids))
+        if uid in uids:
             return spool["id"]
+    if not with_field:
+        log.warning("No spool has a value in extra field '%s' - check --uid-field "
+                    "matches the field key in Spoolman", args.uid_field)
     return None
 
 
+UID_SEPARATORS = re.compile(r"[,;\n]")
+NOT_HEX = re.compile(r"[^0-9A-F]")
+
+
 def _uid_list(val):
-    """Normalise an extra-field value holding one or more UIDs ("04:AB,05CD")."""
-    items = val if isinstance(val, list) else str(val).split(",")
-    return {str(item).replace(":", "").replace(" ", "").replace("-", "").upper()
-            for item in items if str(item).strip()}
+    """Normalise an extra-field value holding one or more UIDs.
+
+    Accepts "04:AB,05CD", "04 AB; 05-CD", '["04AB", "05CD"]' and the same
+    JSON-encoded the way Spoolman stores extra values.
+    """
+    for _ in range(2):  # Spoolman's JSON encoding, then a JSON list typed into a text field
+        if not isinstance(val, str):
+            break
+        try:
+            val = json.loads(val)
+        except ValueError:
+            break
+    items = val if isinstance(val, list) else UID_SEPARATORS.split(str(val))
+    uids = set()
+    for item in items:
+        item = str(item).strip().upper()
+        if item.startswith("0X"):
+            item = item[2:]
+        item = NOT_HEX.sub("", item)
+        if item:
+            uids.add(item)
+    return uids
 
 
 def _missing_route(r):
@@ -172,8 +197,15 @@ def spoolman_add_uid_field(args, spool_id, uid):
     other = spool_id_from_uid(args, uid)
     if other is not None:
         raise RuntimeError(f"tag {uid} is already in spool #{other}'s '{args.uid_field}' field")
-    items = current if isinstance(current, list) else [s.strip() for s in str(current).split(",")]
-    value = ", ".join([s for s in map(str, items) if s.strip()] + [uid])
+    try:
+        as_list = json.loads(current) if isinstance(current, str) else current
+    except ValueError:
+        as_list = None
+    if isinstance(as_list, list):  # keep a JSON list typed into the field as a list
+        value = json.dumps([str(s) for s in as_list] + [uid])
+    else:
+        items = [s.strip() for s in UID_SEPARATORS.split(str(current or ""))]
+        value = ", ".join([s for s in items if s] + [uid])
     # Spoolman replaces the whole extra dict on PATCH, so send every field back
     extra[args.uid_field] = json.dumps(value)
     r = requests.patch(f"{args.spoolman}/api/v1/spool/{spool_id}",
@@ -314,7 +346,12 @@ def handle_tag(args, uid, ndef_bytes):
 
         tag_api = False
         if not args.no_tag_api:
-            result = spoolman_tag_scan(args, uid)
+            try:
+                result = spoolman_tag_scan(args, uid)
+            except Exception as e:
+                # Still try the UID extra field below
+                log.warning("Spoolman tag lookup for %s failed: %s", uid, e)
+                result = None
             tag_api = result is not None
             if result and spool_id is None:
                 spool_id = result.get("matched_spool_id")

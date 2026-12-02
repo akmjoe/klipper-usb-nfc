@@ -172,7 +172,7 @@ You can also link tags from Spoolman's web UI. Pair the browser with reader `kli
 **Older Spoolman: edit the extra field by hand.**
 1. In Spoolman go to **Settings → Extra Fields → Spool** and add a **Text** field with the key `nfc_uid`.
 2. Tap the tag. The console shows `Unknown tag <UID>`.
-3. Edit the spool and paste that UID into the `nfc_uid` field, for example `04A1B2C3D4E580`. To use several tags on one spool, separate the UIDs with commas, for example `04A1B2C3D4E580, 04F6A7B8C9D0E1`. Colons and spaces are ignored, and upper or lower case both work.
+3. Edit the spool and paste that UID into the `nfc_uid` field, for example `04A1B2C3D4E580`. To use several tags on one spool, separate the UIDs with commas, for example `04A1B2C3D4E580, 04F6A7B8C9D0E1`. Commas, semicolons or new lines can separate UIDs, and a JSON list like `["04A1B2C3D4E580", "04F6A7B8C9D0E1"]` works too. Colons, spaces and dashes inside a UID are ignored, and upper or lower case both work. If the UIDs are already in a field with a different key, point the service at it with [`--uid-field`](#configuration) instead.
 
 Tags already set up through the `nfc_uid` field keep working after you upgrade Spoolman, so there's no need to relink them.
 
@@ -258,7 +258,7 @@ NFC_SPOOLMAN_ARGS="--backend pn532 --device tty:nfc-pn532:pn532 --moonraker http
 | `--api-key KEY` | none | Moonraker API key. Needed only if localhost is not in Moonraker's `trusted_clients`. |
 | `--reader-id ID` | `klipper-<hostname>` | Reader name reported to Spoolman with each tap |
 | `--no-tag-api` | off | Don't use Spoolman's tag links |
-| `--uid-field NAME` | `nfc_uid` | Spoolman spool extra field that holds the tag UID. Use `--uid-field ""` to turn it off. |
+| `--uid-field NAME` | `nfc_uid` | Key of the Spoolman spool extra field that holds the tag UIDs, for example `--uid-field card_uids` if another tool already stores them there. Use `--uid-field ""` to turn it off. |
 | `--dump` | off | Print tag contents only; don't change anything |
 | `--link SPOOL_ID` | none | Link the next tapped tag to this spool, select the spool, and exit. Uses the `--uid-field` extra field on Spoolman older than 0.27. |
 | `-v`, `--verbose` | off | Debug logging |
