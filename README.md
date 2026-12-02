@@ -263,6 +263,79 @@ NFC_SPOOLMAN_ARGS="--backend pn532 --device tty:nfc-pn532:pn532 --moonraker http
 | `--link SPOOL_ID` | none | Link the next tapped tag to this spool, select the spool, and exit. Uses the `--uid-field` extra field on Spoolman older than 0.27. |
 | `-v`, `--verbose` | off | Debug logging |
 
+## Reacting to taps (sounds, LEDs)
+
+After each tap, the service runs one of these macros from `nfc_spoolman.cfg`:
+
+| Macro | When |
+|-------|------|
+| `_NFC_SPOOL_SET SPOOL=<id> UID=<uid> LINKED=0\|1` | A tap set the active spool. `LINKED=1` when the tag was newly linked with `NFC_LINK_SPOOL`. |
+| `_NFC_UNKNOWN_TAG UID=<uid>` | The tag isn't linked to any spool. |
+| `_NFC_ERROR UID=<uid>` | The tap failed: linking was refused, or Spoolman or Moonraker returned an error. The console shows why. |
+
+They do nothing by default. To use one, define the same section again in `printer.cfg`, **below** the `[include nfc_spoolman.cfg]` line. The later definition replaces the empty one.
+
+These hooks run only for NFC taps. Picking a spool in Mainsail, Fluidd or Spoolman doesn't call them.
+
+### Example: a beep on each tap
+
+This plays tones through the Klipper host's sound card with `nfc_tone.py`: a high beep when the spool is set, a rising chirp when a tag is newly linked, a low tone for an unknown tag, and three short low beeps for an error. It needs the [`gcode_shell_command`](https://github.com/dw-0/kiauh/blob/master/docs/gcode_shell_command.md) extension (install it with KIAUH), `alsa-utils`, and a speaker on the host's audio output.
+
+1. Install the tools, and let the Klipper user use the sound card:
+
+   ```bash
+   sudo apt install alsa-utils
+   sudo usermod -aG audio $USER
+   sudo systemctl restart klipper
+   ```
+
+2. Find the sound card's name and the output device:
+
+   ```bash
+   aplay -l
+   ```
+
+   For example, `card 1: PCH [...], device 0: ALC233 Analog` is `plughw:PCH,0`. Use the name, not the number: card numbers can change between boots, for example when a USB webcam is plugged in.
+
+3. Check that you hear a beep, and unmute the output if you don't:
+
+   ```bash
+   ~/klipper-usb-nfc/nfc_tone.py --device plughw:PCH,0 1500
+   amixer -c PCH sset Master 80% unmute
+   sudo alsactl store   # keep the volume after a reboot
+   ```
+
+   Each tone is `FREQUENCY` or `FREQUENCY:MILLISECONDS` (150 ms if left out), and several tones play one after the other. Run `nfc_tone.py --help` for details.
+
+4. Add this to `printer.cfg` below `[include nfc_spoolman.cfg]`, using your device from step 2:
+
+   ```ini
+   [gcode_shell_command nfc_tone]
+   # Runs in the background so a tap during a print doesn't pause the printer
+   command: sh -c '~/klipper-usb-nfc/nfc_tone.py --device plughw:PCH,0 "$@" >/dev/null 2>&1 &' nfc_tone
+   timeout: 2
+
+   [gcode_macro _NFC_SPOOL_SET]
+   gcode:
+     {% if params.LINKED|default(0)|int %}
+       RUN_SHELL_COMMAND CMD=nfc_tone PARAMS="1200:100 1800"
+     {% else %}
+       RUN_SHELL_COMMAND CMD=nfc_tone PARAMS=1500
+     {% endif %}
+
+   [gcode_macro _NFC_UNKNOWN_TAG]
+   gcode:
+     RUN_SHELL_COMMAND CMD=nfc_tone PARAMS=400:300
+
+   [gcode_macro _NFC_ERROR]
+   gcode:
+     RUN_SHELL_COMMAND CMD=nfc_tone PARAMS="300:120 300:120 300:120"
+   ```
+
+5. Restart Klipper and tap a tag.
+
+A printer that has a beeper on the mainboard with an `M300` macro can call that instead, for example `M300 S1500 P200`. That beeper sits in the print's move queue, so during a print the beep comes after the moves already queued.
+
 ## Moonraker update manager (optional)
 
 To get updates through Mainsail or Fluidd, add this to `moonraker.conf` and restart Moonraker:
@@ -337,7 +410,8 @@ Check that the antenna side faces the tag and that the module isn't mounted agai
 | File | Purpose |
 |------|---------|
 | `nfc_spoolman.py` | The reader service |
-| `nfc_spoolman.cfg` | Klipper macros for linking tags (`NFC_LINK_SPOOL`, `NFC_LINK_CANCEL`) |
+| `nfc_spoolman.cfg` | Klipper macros for linking tags (`NFC_LINK_SPOOL`, `NFC_LINK_CANCEL`) and the [tap hooks](#reacting-to-taps-sounds-leds) |
+| `nfc_tone.py` | Plays tones through the host's sound card, for the [beep example](#example-a-beep-on-each-tap) |
 | `install.sh` | Installer (`--pn532 <device>` for a PN532) |
 | `nfc-spoolman.service` | systemd unit template (`install.sh` fills in the user and path) |
 | `nfc-spoolman.env.example` | Example options file |

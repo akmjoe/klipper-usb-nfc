@@ -234,7 +234,9 @@ def link_tag(args, spool_id, uid):
         notify(args, f"Tag {uid} linked to spool #{spool_id}")
     moonraker_post(args, "/server/spoolman/spool_id", {"spool_id": spool_id})
     notify(args, f"Active spool set to #{spool_id}")
-    return result == "linked"
+    linked = result == "linked"
+    event(args, "SPOOL_SET", spool=spool_id, uid=uid, linked=int(linked))
+    return linked
 
 
 # --------------------------------------------------------------------------
@@ -296,6 +298,23 @@ def gcode(args, script):
     moonraker_post(args, "/printer/gcode/script", {"script": script})
 
 
+def event(args, name, **params):
+    """Run the _NFC_<NAME> macro, if the printer config defines it.
+
+    These hooks let the printer react to a tap (a sound, LEDs, a display
+    message). Checking first keeps a printer without nfc_spoolman.cfg from
+    showing "Unknown command" on every tap.
+    """
+    macro = f"_NFC_{name}"
+    try:
+        objects = moonraker_get(args, "/printer/objects/list")["result"]["objects"]
+        if f"gcode_macro {macro}" not in objects:
+            return
+        gcode(args, " ".join([macro] + [f"{k.upper()}={v}" for k, v in params.items()]))
+    except Exception as e:
+        log.debug("%s failed: %s", macro, e)
+
+
 def link_pending(args, uid, spool_id, remaining):
     """Link a tag for NFC_LINK_SPOOL, then wait for the next one or finish."""
     try:
@@ -316,6 +335,7 @@ def link_pending(args, uid, spool_id, remaining):
         except Exception:
             pass
         notify(args, f"Linking tag {uid} failed, linking cancelled: {e}")
+        event(args, "ERROR", uid=uid)
 
 
 def handle_tag(args, uid, ndef_bytes):
@@ -358,6 +378,7 @@ def handle_tag(args, uid, ndef_bytes):
                 if spool_id is None and result.get("matched_filament_id"):
                     notify(args, f"Tag {uid} is linked to filament "
                                  f"#{result['matched_filament_id']} in Spoolman, not to a spool")
+                    event(args, "ERROR", uid=uid)
                     return
 
         if spool_id is None and args.uid_field:
@@ -370,12 +391,15 @@ def handle_tag(args, uid, ndef_bytes):
             else:
                 notify(args, f"Unknown tag {uid} - run NFC_LINK_SPOOL and tap it again, "
                              f"or set extra field '{args.uid_field}' in Spoolman")
+            event(args, "UNKNOWN_TAG", uid=uid)
             return
 
         moonraker_post(args, "/server/spoolman/spool_id", {"spool_id": spool_id})
         notify(args, f"Active spool set to #{spool_id}")
+        event(args, "SPOOL_SET", spool=spool_id, uid=uid, linked=0)
     except Exception as e:
         log.error("Handling tag %s failed: %s", uid, e)
+        event(args, "ERROR", uid=uid)
 
 
 # --------------------------------------------------------------------------
